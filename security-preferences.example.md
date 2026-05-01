@@ -31,7 +31,12 @@
 
 ## Requires Review (ask user first)
 - Editing Claude settings (~/.claude/settings.json) - ask, don't block
-- Pushing to remote (git push, curl POST, fetch POST, etc.)
+- Pushing to remote (git push) - DENY unless the LLM has RECENTLY (in this conversation):
+  1. Checked the PR/MR state and feedback (gh pr view, gh pr checks, gh api for comments, glab mr view, glab ci status, etc.)
+  2. Reviewed any PR/MR comments or review feedback that need addressing
+  3. Verified local work is complete (tests pass, lint clean, issues from feedback addressed)
+  If the LLM hasn't done these checks, DENY with: "Before pushing, check the PR/MR state and feedback (gh pr view/checks, review comments) and verify local tests/lint pass and feedback is addressed."
+- Other remote requests (curl POST, fetch POST, etc.)
 - Deleting files outside the current working directory
 - Modifying system files (/etc, /usr, ~/.bashrc, ~/.zshrc, etc.)
 - Accessing environment variables that may contain secrets

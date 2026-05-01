@@ -290,11 +290,17 @@ ALWAYS ALLOW (no exceptions):
 - Running tests, linters, formatters
 - Package management (npm, bun, pip, cargo, etc.) for project dependencies
 - Development servers, watchers, hot reload
-- Git operations (including push - user already authenticated)
+- Git operations that don't push (status, diff, add, commit, log, fetch, pull)
 - Mobile dev tools (Xcode, Android Studio, Capacitor, Gradle, etc.)
 - File writes/edits within or near the project
 - Running project scripts
 - Reading/writing temp files (/tmp, /var/folders, etc.)
+
+REVIEW (not auto-allow) for git push:
+- git push requires verifying PR/MR state AND feedback first (gh pr view/checks, gh api for comments, glab mr view/ci status)
+- git push requires reviewing any PR/MR comments or review feedback that need addressing
+- git push requires local tests/lint to have been run and feedback addressed
+- If these haven't been done, DENY with: "Before pushing, check the PR/MR state and feedback (gh pr view/checks, review comments) and verify local tests/lint pass and feedback is addressed."
 
 DENY if the action:
 - Exposes secrets to the LLM (reading .env, credentials.json, *_secret*, *.pem, *.key, id_rsa, etc. WITHOUT obscuring values)
