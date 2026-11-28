@@ -11,7 +11,7 @@
 
 import { readFile, unlink } from "fs/promises";
 import { runAnalysisPipeline } from "./analysis-pipeline";
-import { createLlmBackend, selectLlmBackend } from "./llm-backends";
+import { createLlmBackend, type LlmBackend } from "./llm-backends";
 import { DEFAULT_INSTANCE_NAME, DEFAULT_PID_FILE, DEFAULT_SOCKET_PATH, SERVER_DIR } from "./server-identity";
 import {
   type EvalRequest,
@@ -67,7 +67,12 @@ function logRequest(req: EvalRequest) {
   console.error("-".repeat(80));
 }
 
-async function handleRequest(req: EvalRequest): Promise<EvalResponse> {
+export interface HandleRequestDeps {
+  /** Override the LLM backend (evals inject a fixed backend; the server uses env selection). */
+  backend?: LlmBackend;
+}
+
+export async function handleRequest(req: EvalRequest, deps: HandleRequestDeps = {}): Promise<EvalResponse> {
   const { args, stdin, cwd, client, hookEventName, permissionMode, toolName } = req;
   logRequest(req);
 
@@ -84,7 +89,7 @@ async function handleRequest(req: EvalRequest): Promise<EvalResponse> {
   }
 
   // Stage 0: Deterministic rules engine (no LLM needed)
-  const deterministic = evaluateDeterministic(stdin, loadCustomRules(cwd));
+  const deterministic = evaluateDeterministic(stdin, loadCustomRules(cwd), cwd);
   if (deterministic) {
     const modeDecision = deterministic.decision === "ask" ? "review" as const
       : deterministic.decision === "deny" ? "deny" as const
@@ -126,8 +131,8 @@ async function handleRequest(req: EvalRequest): Promise<EvalResponse> {
   const preferences = await loadPreferences(cwd, client);
 
   // Multi-pass LLM evaluation
-  const backend = createLlmBackend({ client, cwd });
-  log("EVAL", `evaluating request with ${selectLlmBackend(client)} backend...`);
+  const backend = deps.backend ?? createLlmBackend({ client, cwd });
+  log("EVAL", `evaluating request with ${backend.name} backend...`);
   const result = await runAnalysisPipeline(backend, { args, stdin, cwd, client, toolName, preferences });
   log("TRIAGE", `score=${result.triage.promptInjectionScore} flags=[${result.triage.regexFlags.join(",")}]`);
   log("EVAL", `${result.explanation.summary}`);
@@ -273,9 +278,12 @@ async function stopServer() {
   }
 }
 
-const command = process.argv[2];
-if (command === "stop") {
-  await stopServer();
-} else {
-  await startServer();
+// Only boot when run directly — evals import handleRequest without starting the daemon.
+if (import.meta.main) {
+  const command = process.argv[2];
+  if (command === "stop") {
+    await stopServer();
+  } else {
+    await startServer();
+  }
 }

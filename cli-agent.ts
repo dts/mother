@@ -59,7 +59,7 @@ async function main() {
     return;
   }
 
-  const deterministic = evaluateDeterministic(stdinContent);
+  const deterministic = evaluateDeterministic(stdinContent, undefined, cwd);
   if (deterministic) {
     const modeDecision = deterministic.decision === "ask" ? "review" as const
       : deterministic.decision === "deny" ? "deny" as const
