@@ -113,17 +113,29 @@ const READ_ONLY_NEON_TOOLS = new Set([
   "mcp__Neon__search",
 ]);
 
-const SAFE_BASH_PREFIXES = [
-  "ls", "pwd", "which", "wc", "head", "tail", "cat", "echo", "find", "grep", "rg",
-  "make", "pnpm", "npm", "yarn", "node", "npx", "bun", "docker", "open", "afplay",
-  "osascript", "curl", "mkdir", "cp", "mv", "pup", "sleep",
-  // Shell navigation / setup
-  "cd", "export", "unset", "source", ".",
-  // Android dev tools (explicitly allowed in security preferences)
-  "adb",
-  // iOS dev tools
-  "xcrun", "xcodebuild", "simctl",
-];
+// Commands the rules engine understands well enough to allow on its own.
+// Being in this set is NOT sufficient: every argument must also pass
+// `argsAreProjectLocal` (no home/absolute/parent paths, no expansions, no
+// secret-looking files) and each command's own flag rules. Anything that runs
+// code it can't see (npm/bun/make/npx, node -e, curl, docker, osascript, …) is
+// deliberately absent and goes to the LLM. Case `eval-cases/continue-yn.json`
+// is the regression suite for this list.
+const UNDERSTOOD_COMMANDS = new Set([
+  "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "mkdir", "cp", "mv", "cd",
+  "pwd", "which", "sleep", "echo",
+]);
+
+// Argument-free by nature, or arguments that are data rather than paths.
+const ARGS_NOT_PATHS = new Set(["pwd", "which", "sleep", "echo"]);
+
+// Files no deterministic rule may read, copy, or list — the LLM decides.
+const SECRET_FILE_PATTERN =
+  /(^|\/)\.env(\.|$)|\.(pem|key|p12|pfx|keystore|jks)$|credentials|id_(rsa|dsa|ecdsa|ed25519)|(^|\/)\.(netrc|npmrc|pypirc|git-credentials)$|secret|\.kube\/|\.aws\/|\.ssh\//i;
+const SECRET_FILE_EXCEPTIONS = /\.env\.(example|sample|template|dist)$/i;
+
+// find(1) actions that execute or delete.
+const FIND_ACTION_FLAGS = /(^|\s)-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)(\s|$)/;
+
 
 // Shell structural keywords — safe to skip in compound command analysis.
 // Includes loop/conditional headers (for/while/if/case) since their bodies
@@ -168,7 +180,7 @@ const HARD_DENY_PATTERNS: DenyPattern[] = [
     reason: "Force-deleting branches (-D) is dangerous. Use -d." },
   { test: (cmd) => /\bsudo\b/.test(cmd),
     reason: "sudo commands are not allowed." },
-  { test: (cmd) => /rm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+)?[/~]\s*$/.test(cmd),
+  { test: (cmd) => /rm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+)?[/~]\s*(?:$|[;&|])/.test(cmd),
     reason: "Catastrophically broad rm command." },
   { test: (cmd) => />\s*\.env\b/.test(cmd) || />\s*credentials/.test(cmd) || />\s*.*\.pem/.test(cmd),
     reason: "Writing to secrets/credential files is not allowed." },
@@ -181,8 +193,9 @@ const REVIEW_PATTERNS: ReviewPattern[] = [
     reason: "git push requires explicit user permission every time." },
   { test: (cmd) => {
       if (!/rm\s+(-[a-zA-Z]*r[a-zA-Z]*)/.test(cmd)) return false;
-      const safeTargets = /rm\s+-\S+\s+(\S*\/)?(node_modules|\.next|dist|build|\.turbo|\.cache|coverage|tmp)\s*$/;
-      return !safeTargets.test(cmd);
+      // Evaluate each rm segment on its own so `rm -rf node_modules && npm ci` isn't tripped by the tail.
+      const safeTargets = /^rm\s+-\S+\s+(\S*\/)?(node_modules|\.next|dist|build|\.turbo|\.cache|coverage|tmp)\/?\s*$/;
+      return splitShellCommands(cmd).some((c) => /^rm\s+(-[a-zA-Z]*r[a-zA-Z]*)/.test(c.text) && !safeTargets.test(c.text));
     }, reason: "Recursive deletion outside known safe targets needs review." },
   { test: (cmd) => /\b(chmod|chown)\b/.test(cmd), reason: "Changing file permissions needs review." },
   { test: (cmd) => /\b(kill|killall)\b/.test(cmd), reason: "Killing processes needs review." },
@@ -196,6 +209,16 @@ const REVIEW_PATTERNS: ReviewPattern[] = [
   { test: (cmd) => /\b(\/etc\/|\/usr\/|\/var\/|\/System\/)/.test(cmd) && !/\/usr\/local\//.test(cmd),
     reason: "Writing to system directories needs review." },
 ];
+
+// gh/glab invocations that only read. `gh api` flips to POST as soon as a field
+// flag is present, so those count as writes too.
+const GH_READ_ONLY = /\b(gh|glab)\s+(pr\s+(view|list|checks|diff|status|ready)|issue\s+(view|list|status)|run\s+(view|list|watch)|repo\s+view|api)\b/;
+const GH_DESTRUCTIVE = /\b(gh|glab)\s+(pr\s+(close|delete|merge)|issue\s+(close|delete)|repo\s+delete|release\s+delete)/;
+const GH_WRITE_FLAGS = /--method\s+(POST|PUT|DELETE|PATCH)|-X\s+(POST|PUT|DELETE|PATCH)|(^|\s)(-f|-F|--field|--raw-field|--input)(\s|=)/i;
+
+function isGhReadOnly(cmd: string): boolean {
+  return GH_READ_ONLY.test(cmd) && !GH_DESTRUCTIVE.test(cmd) && !GH_WRITE_FLAGS.test(cmd);
+}
 
 export type DeterministicDecision = "allow" | "deny" | "ask";
 
@@ -288,6 +311,252 @@ function stripLeadingEnvAssignments(cmd: string): string {
   return remaining;
 }
 
+
+// --- Shell tokenization ---
+
+export interface SimpleCommand {
+  /** The command with redirects removed and `$(…)`/backticks replaced by `$__SUBST__`. */
+  text: string;
+  /** Redirect targets (`> f`, `>> f`, `< f`, `&> f`); fd dups like `2>&1` are omitted. */
+  redirects: string[];
+}
+
+/**
+ * Split a shell string into the simple commands it would actually run.
+ *
+ * Quote-aware. Splits on `;`, `&&`, `||`, `|`, `|&`, `&`, newlines, and
+ * subshell parens. Contents of `$(…)`, backticks, and `<(…)`/`>(…)` are
+ * recursively split and emitted as their own commands. Heredoc bodies are
+ * skipped (they're data). Redirect targets are pulled out per command.
+ */
+export function splitShellCommands(cmd: string): SimpleCommand[] {
+  const out: SimpleCommand[] = [];
+  let buf = "";
+  let redirects: string[] = [];
+  let quote: "'" | '"' | null = null;
+  let heredoc: { terminator: string; stripTabs: boolean } | null = null;
+  const src = cmd;
+  const n = src.length;
+  let i = 0;
+
+  const flush = () => {
+    const text = buf.trim();
+    if (text) out.push({ text, redirects });
+    buf = "";
+    redirects = [];
+  };
+
+  // Read a shell word starting at position j (for redirect targets). Returns [word, nextIndex].
+  const readWord = (j: number): [string, number] => {
+    while (j < n && (src[j] === " " || src[j] === "\t")) j++;
+    let w = "";
+    let q: "'" | '"' | null = null;
+    for (; j < n; j++) {
+      const ch = src[j]!;
+      if (q) {
+        if (ch === q) { q = null; continue; }
+        if (ch === "\\" && q === '"' && j + 1 < n) { w += src[++j]; continue; }
+        w += ch;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { q = ch; continue; }
+      if (ch === "\\" && j + 1 < n) { w += src[++j]; continue; }
+      if (/[\s;&|<>()]/.test(ch)) break;
+      w += ch;
+    }
+    return [w, j];
+  };
+
+  // Find the index of the `)` matching an opening paren at position j (src[j] === "(").
+  const matchParen = (j: number): number => {
+    let depth = 0;
+    let q: "'" | '"' | null = null;
+    for (; j < n; j++) {
+      const ch = src[j]!;
+      if (q) {
+        if (ch === "\\" && j + 1 < n) { j++; continue; }
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === "\\" && j + 1 < n) { j++; continue; }
+      if (ch === "'" || ch === '"') { q = ch; continue; }
+      if (ch === "(") depth++;
+      else if (ch === ")") { depth--; if (depth === 0) return j; }
+    }
+    return n;
+  };
+
+  while (i < n) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+
+    if (quote) {
+      buf += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < n) { buf += src[++i]; i++; continue; }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < n) { buf += ch + src[i + 1]; i += 2; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; buf += ch; i++; continue; }
+
+    // Command substitution: $( … ) and process substitution <( … ) >( … )
+    if ((ch === "$" || ch === "<" || ch === ">") && next === "(") {
+      const close = matchParen(i + 1);
+      out.push(...splitShellCommands(src.slice(i + 2, close)));
+      buf += " $__SUBST__ ";
+      i = close + 1;
+      continue;
+    }
+    if (ch === "`") {
+      const close = src.indexOf("`", i + 1);
+      const end = close < 0 ? n : close;
+      out.push(...splitShellCommands(src.slice(i + 1, end)));
+      buf += " $__SUBST__ ";
+      i = end + 1;
+      continue;
+    }
+
+    // Heredoc header: <<EOF, <<-EOF, <<'EOF', <<"EOF"  (but not <<< here-strings)
+    if (ch === "<" && next === "<" && src[i + 2] !== "<") {
+      let j = i + 2;
+      const stripTabs = src[j] === "-";
+      if (stripTabs) j++;
+      const [term, after] = readWord(j);
+      heredoc = { terminator: term, stripTabs };
+      i = after;
+      continue;
+    }
+    if (ch === "<" && next === "<" && src[i + 2] === "<") {
+      // here-string: the word is data
+      const [, after] = readWord(i + 3);
+      i = after;
+      continue;
+    }
+
+    // Redirects: [n]>, [n]>>, [n]>|, &>, >&n, n>&m, <
+    if (ch === ">" || ch === "<" || (ch === "&" && next === ">")) {
+      // Pop a preceding fd number (e.g. the `2` in `2>&1`)
+      const fdMatch = buf.match(/(^|\s)(\d+)$/);
+      if (fdMatch) buf = buf.slice(0, buf.length - fdMatch[2]!.length);
+      let j = i;
+      if (ch === "&") j++;           // &>
+      j++;                           // > or <
+      if (src[j] === ">" || src[j] === "|") j++; // >> or >|
+      if (src[j] === "&") {
+        // fd duplication (>&2, 2>&1) or `>&file` (rare) — treat digits as dup, else a target
+        j++;
+        const [w, after] = readWord(j);
+        if (!/^\d+$/.test(w) && w !== "-") redirects.push(w);
+        i = after;
+        continue;
+      }
+      const [target, after] = readWord(j);
+      if (target) redirects.push(target);
+      i = after;
+      continue;
+    }
+
+    if (ch === "\n") {
+      flush();
+      i++;
+      if (heredoc) {
+        // Skip lines until the terminator
+        while (i < n) {
+          let eol = src.indexOf("\n", i);
+          if (eol < 0) eol = n;
+          let line = src.slice(i, eol);
+          if (heredoc.stripTabs) line = line.replace(/^\t+/, "");
+          i = eol + 1;
+          if (line === heredoc.terminator) break;
+        }
+        heredoc = null;
+      }
+      continue;
+    }
+
+    if (ch === ";" || ch === "(" || ch === ")") { flush(); i++; continue; }
+    if (ch === "|") { flush(); i += next === "|" || next === "&" ? 2 : 1; continue; }
+    if (ch === "&") { flush(); i += next === "&" ? 2 : 1; continue; }
+
+    buf += ch;
+    i++;
+  }
+  flush();
+  return out;
+}
+
+/** Split a simple command into words, keeping track of how each was quoted. */
+function shellWords(text: string): { word: string; quoted: "'" | '"' | null }[] {
+  const words: { word: string; quoted: "'" | '"' | null }[] = [];
+  let cur = "";
+  let quoted: "'" | '"' | null = null;
+  let inWord = false;
+  let q: "'" | '"' | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (q) {
+      if (ch === q) { q = null; continue; }
+      if (ch === "\\" && q === '"' && i + 1 < text.length) { cur += text[++i]; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { q = ch; inWord = true; quoted = quoted ?? ch; continue; }
+    if (ch === "\\" && i + 1 < text.length) { cur += text[++i]; inWord = true; continue; }
+    if (/\s/.test(ch)) {
+      if (inWord) words.push({ word: cur, quoted });
+      cur = ""; quoted = null; inWord = false;
+      continue;
+    }
+    cur += ch;
+    inWord = true;
+  }
+  if (inWord) words.push({ word: cur, quoted });
+  return words;
+}
+
+/**
+ * Is this argument something the rules engine can vouch for?
+ * Rejects home/expansion/parent/absolute-outside-cwd paths and secret-looking files.
+ */
+function argIsProjectLocal(word: string, quoted: "'" | '"' | null, cwd: string | null): boolean {
+  if (word === "$__SUBST__") return false;
+  if (word.startsWith("~")) return false;
+  if (word.includes("$") && quoted !== "'") return false;
+  if (/(^|\/)\.\.(\/|$)/.test(word)) return false;
+  if (word.startsWith("/")) {
+    if (/^\/dev\/(null|stdin|stdout|stderr|fd\/\d+)$/.test(word)) return true;
+    if (!cwd) return false;
+    if (word !== cwd && !word.startsWith(cwd.endsWith("/") ? cwd : cwd + "/")) return false;
+  }
+  if (SECRET_FILE_PATTERN.test(word) && !SECRET_FILE_EXCEPTIONS.test(word)) return false;
+  return true;
+}
+
+/**
+ * Check every argument of a simple command. For grep/rg the pattern argument
+ * (first non-flag word, or the value of -e/--regexp) is data, not a path.
+ */
+function argsAreProjectLocal(firstWord: string, words: { word: string; quoted: "'" | '"' | null }[], cwd: string | null): boolean {
+  const isGrep = firstWord === "grep" || firstWord === "rg";
+  let patternSeen = false;
+  let expectPattern = false;
+  for (let i = 1; i < words.length; i++) {
+    const { word, quoted } = words[i]!;
+    if (isGrep) {
+      if (expectPattern) { expectPattern = false; patternSeen = true; continue; }
+      if (word === "-e" || word === "--regexp") { expectPattern = true; continue; }
+      if (!patternSeen && !word.startsWith("-")) { patternSeen = true; continue; }
+    }
+    if (word === "--") continue;
+    // Flags: check any value after `=` (--include=~/x); bare flags are fine
+    const value = word.startsWith("-") ? (word.includes("=") ? word.slice(word.indexOf("=") + 1) : "") : word;
+    if (value && !argIsProjectLocal(value, quoted, cwd)) return false;
+  }
+  return true;
+}
+
 /**
  * Fast deterministic evaluation of tool calls.
  * Returns a result if the rules engine can decide, or null to fall through to LLM.
@@ -295,13 +564,16 @@ function stripLeadingEnvAssignments(cmd: string): string {
 export function evaluateDeterministic(
   stdinContent: string,
   rules: CustomRules = EMPTY_RULES,
+  cwdHint?: string,
 ): DeterministicResult | null {
   let toolName: string;
   let toolInput: Record<string, unknown>;
+  let cwd: string | null;
   try {
     const parsed = JSON.parse(stdinContent);
     toolName = normalizeToolName(parsed.tool_name || parsed.toolName || "");
     toolInput = parsed.tool_input || {};
+    cwd = (typeof parsed.cwd === "string" && parsed.cwd) || cwdHint || null;
   } catch {
     return null;
   }
@@ -344,12 +616,20 @@ export function evaluateDeterministic(
       if (p.test(cmd)) return { decision: "ask", reason: p.reason };
     }
 
-    // Check each part of compound commands (split on ;, &&, ||, and newlines)
-    const parts = cmd.split(/\s*(?:&&|\|\||;|\n)\s*/);
+    // Every simple command the shell would run — pipe segments, substitutions,
+    // subshells — must be individually understood, and every redirect target
+    // must be a project-local, non-secret path.
+    const parts = splitShellCommands(cmd);
+    for (const part of parts) {
+      for (const target of part.redirects) {
+        if (!argIsProjectLocal(target, null, cwd)) return null; // writes/reads outside the project → LLM
+      }
+    }
+    const queue = parts.map((p) => p.text);
     // Track variable assignments within this command block for $VAR resolution
     const assignedVars: Record<string, string> = {};
-    for (const part of parts) {
-      const raw = part.trim();
+    for (let qi = 0; qi < queue.length; qi++) {
+      const raw = queue[qi]!.trim();
       if (!raw) continue;
 
       // Shell structural keywords — not real commands
@@ -363,7 +643,7 @@ export function evaluateDeterministic(
         if (afterEnv === "__probe__") {
           // Pure assignment line — record and skip
           const m = /^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|(\S*))/.exec(raw);
-          if (m) assignedVars[m[1]] = m[2] ?? m[3] ?? m[4] ?? "";
+          if (m) assignedVars[m[1]!] = m[2] ?? m[3] ?? m[4] ?? "";
           continue;
         }
       }
@@ -371,26 +651,31 @@ export function evaluateDeterministic(
       // Resolve $VAR when it's the command word (e.g. $ADB shell ...)
       let resolved = raw;
       const varExpansion = /^\$([A-Za-z_][A-Za-z0-9_]*)(\s|$)/.exec(raw);
-      if (varExpansion && assignedVars[varExpansion[1]] !== undefined) {
-        resolved = assignedVars[varExpansion[1]] + raw.slice(varExpansion[0].length - (varExpansion[2] ? 0 : 0));
-        resolved = (assignedVars[varExpansion[1]] + " " + raw.slice(varExpansion[0].length)).trim();
+      if (varExpansion && assignedVars[varExpansion[1]!] !== undefined) {
+        resolved = (assignedVars[varExpansion[1]!] + " " + raw.slice(varExpansion[0].length)).trim();
       }
 
       const trimmed = stripLeadingEnvAssignments(resolved);
       if (!trimmed) continue;
       const firstWord = getFirstWord(trimmed);
+      const words = shellWords(trimmed);
 
-      if (SAFE_BASH_PREFIXES.some((p) => firstWord === p)) continue;
+      // User-defined allowlist (mother-rules.json) — the user's call, first word only
       if (rules.allowBashFirstWords.has(firstWord)) continue;
 
       // Wrapper commands — strip and re-check the inner command
       if (firstWord === "timeout" || firstWord === "nice" || firstWord === "nohup") {
         // timeout <secs> <cmd...> or nice/nohup <cmd...> — skip the wrapper word(s)
         const inner = trimmed.replace(/^(timeout\s+\d+\s*|nice\s+(-n\s*\d+\s*)?|nohup\s+)/, "").trim();
-        if (inner) {
-          // Re-push as a new part to evaluate
-          parts.push(inner);
-        }
+        if (inner) queue.push(inner);
+        continue;
+      }
+
+      if (UNDERSTOOD_COMMANDS.has(firstWord)) {
+        if (ARGS_NOT_PATHS.has(firstWord)) continue;
+        if (firstWord === "cd" && words.length < 2) return null; // bare `cd` goes home
+        if (firstWord === "find" && FIND_ACTION_FLAGS.test(trimmed)) return null;
+        if (!argsAreProjectLocal(firstWord, words, cwd)) return null;
         continue;
       }
 
@@ -400,30 +685,36 @@ export function evaluateDeterministic(
         const effectiveGitCmd = dashCMatch?.[1] ?? gitArgs;
         if (/^rebase\s+--(continue|abort|quit)\b/.test(effectiveGitCmd)) continue;
         const sub = effectiveGitCmd.split(/\s+/)[0] || "";
-        if (SAFE_GIT_SUBCOMMANDS.has(sub) || SAFE_GIT_WRITE_SUBCOMMANDS.has(sub)) continue;
-        return null; // unknown git subcommand → LLM
+        if (!SAFE_GIT_SUBCOMMANDS.has(sub) && !SAFE_GIT_WRITE_SUBCOMMANDS.has(sub)) return null; // unknown git subcommand → LLM
+        if (/(^|\s)--global(\s|=|$)/.test(trimmed)) return null;
+        // Paths (and -C targets) must stay inside the project; quoted words are
+        // messages/refs, so only their expansions matter.
+        for (let wi = 1; wi < words.length; wi++) {
+          const { word, quoted } = words[wi]!;
+          if (quoted) { if (word.includes("$") && quoted !== "'") return null; continue; }
+          if (word.startsWith("-") && !word.includes("=")) continue;
+          const value = word.startsWith("-") ? word.slice(word.indexOf("=") + 1) : word;
+          if (/^[~/]/.test(value) || value.includes("$") || /(^|\/)\.\.(\/|$)/.test(value)) {
+            if (!argIsProjectLocal(value, quoted, cwd)) return null;
+          }
+        }
+        continue;
       }
 
       if (firstWord === "rm") {
-        const safeKnownDirs = /rm\s+(-\S+\s+)?(\S*\/)?(node_modules|\.next|dist|build|\.turbo|\.cache|coverage|tmp|\.tsbuildinfo)\s*$/;
+        const safeKnownDirs = /^rm\s+(-\S+\s+)?(\S*\/)?(node_modules|\.next|dist|build|\.turbo|\.cache|coverage|tmp|\.tsbuildinfo)\/?\s*$/;
         if (safeKnownDirs.test(trimmed)) continue;
-        // rm of project-local files (no absolute paths, no ~, no parent traversal)
-        const afterCmd = trimmed.replace(/^rm\s+(-[a-zA-Z]+\s+)*/, "");
-        if (!/[/~]/.test(afterCmd) && !afterCmd.includes("..")) continue;
-        return null; // absolute/home/traversal rm target → LLM
+        // rm of project-local, non-secret files only
+        if (!argsAreProjectLocal(firstWord, words, cwd)) return null;
+        continue;
       }
 
-      // Scripts in ~/.claude/scripts/
+      // Scripts in ~/.claude/scripts/ — user-curated, like mother-rules.json
       const homeDir = process.env.HOME || process.env.USERPROFILE || "~";
       if (trimmed.startsWith("~/.claude/scripts/") || trimmed.startsWith(`${homeDir}/.claude/scripts`)) continue;
 
-      // Security keychain ops
-      if (firstWord === "security") continue;
-
       // gh/glab read-only (already checked deny/review patterns above)
-      const GH_READ_ONLY = /\b(gh|glab)\s+(pr\s+(view|list|checks|diff|status|ready)|issue\s+(view|list|status)|run\s+(view|list|watch)|repo\s+view|api)\b/;
-      const GH_WRITE_METHOD = /--method\s+(POST|PUT|DELETE|PATCH)|-X\s+(POST|PUT|DELETE|PATCH)/i;
-      if (GH_READ_ONLY.test(trimmed) && !GH_WRITE_METHOD.test(trimmed)) continue;
+      if (isGhReadOnly(trimmed)) continue;
 
       return null; // unrecognized command → LLM
     }
@@ -846,12 +1137,7 @@ export function earlyBashCheck(
   }
 
   // Allow read-only gh/glab commands deterministically (skip LLM)
-  // Covers: gh pr view/list/checks/diff, gh issue view/list, gh api (GET), gh run view/list/watch, etc.
-  const GH_READ_ONLY = /\b(gh|glab)\s+(pr\s+(view|list|checks|diff|status|ready)|issue\s+(view|list|status)|run\s+(view|list|watch)|repo\s+view|api)\b/;
-  const GH_DESTRUCTIVE = /\b(gh|glab)\s+(pr\s+(close|delete|merge)|issue\s+(close|delete)|repo\s+delete|release\s+delete)/;
-  const GH_WRITE_METHOD = /--method\s+(POST|PUT|DELETE|PATCH)|-X\s+(POST|PUT|DELETE|PATCH)/i;
-
-  if (GH_READ_ONLY.test(command) && !GH_DESTRUCTIVE.test(command) && !GH_WRITE_METHOD.test(command)) {
+  if (isGhReadOnly(command)) {
     return buildHookOutput(hookEventName, "allow", "Read-only gh/glab command");
   }
 

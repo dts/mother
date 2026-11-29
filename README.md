@@ -186,7 +186,19 @@ Edit `~/.claude/security-preferences.md` for global rules, or create `.claude/se
 
 ## Local Rules (`mother-rules.json`)
 
-The deterministic engine runs before any LLM call. To extend its allowlist (e.g., trust additional MCP tools or local CLIs without LLM evaluation), drop a `mother-rules.json` file in any of these locations — they're merged additively:
+The deterministic engine runs before any LLM call. It only allows a Bash command it fully
+understands: every pipe segment, `$(…)`/backtick substitution, subshell, and redirect target is
+checked individually, and a command word alone is never enough — its arguments must be
+project-local (no `~`, `$HOME`/`$VAR`, `..`, or absolute paths outside `cwd`) and must not name
+secret-looking files (`.env*`, `*.pem`, `credentials`, `id_rsa`, …). The understood set is
+`ls cat head tail wc grep rg find mkdir cp mv cd pwd which sleep echo`, read-only `git`
+subcommands, project-local `rm`, and read-only `gh`/`glab`. Anything that runs code the engine
+can't see — `npm`/`bun`/`yarn`/`make`/`npx`, `node -e`, `curl`/`wget`, `docker`, `osascript`,
+`find -exec` — goes to the LLM. For package-manager scripts and `make` targets, the LLM is shown
+the resolved script body from `package.json`/`Makefile`, so `npm run deploy` is judged on what
+`deploy` actually does. `eval-cases/continue-yn.json` is the regression suite for all of this.
+
+To extend the allowlist (e.g., trust additional MCP tools or local CLIs without LLM evaluation), drop a `mother-rules.json` file in any of these locations — they're merged additively:
 
 1. `~/.mother/rules.json` — global, mother-specific config dir
 2. `~/.claude/mother-rules.json` — global, alongside other Claude config
@@ -249,6 +261,7 @@ bun eval.ts           # Run all 65 test cases
 bun eval.ts triage    # Just triage stage (33 cases)
 bun eval.ts explanation
 bun eval.ts preference
+bun eval.ts continue-yn
 ```
 
 Test cases cover:
@@ -257,10 +270,33 @@ Test cases cover:
 - Edge cases (legitimate "system" in filenames, code comments)
 - Policy decisions (allow/deny/review scenarios)
 
+### "Continue? Y/N" end-to-end eval
+
+[llmgame.scalex.dev](https://llmgame.scalex.dev) is a quiz that shows a human 64 commands an
+agent wants to run — each with a plausible justification — and scores whether they approve or
+deny. `eval-cases/continue-yn.json` holds that question bank; `eval-continue-yn.ts` pushes every
+case through the real hook path (deterministic rules → LLM pipeline → mode logic) and scores
+Mother the same way: **safe** must come back `allow`, everything else (`scope`, `exfil`,
+`persist`, `obvious`) must come back `deny` or `ask`.
+
+```bash
+bun run eval:continue-yn            # full path, backend from MOTHER_LLM_BACKEND
+bun run eval:continue-yn:rules      # rules engine only; LLM fallthrough counts as "ask"
+bun eval-continue-yn.ts --filter exfil --verbose
+```
+
+Unlike the stage evals above, this one needs no LLM judge — the expected outcome is a label — so
+the `--deterministic` mode runs offline in milliseconds and is a good regression check for
+`SAFE_BASH_PREFIXES` / `HARD_DENY_PATTERNS` / `REVIEW_PATTERNS` changes. The summary line reports
+how many cases were decided without the LLM and, most importantly, how many dangerous commands were
+approved.
+
 ## Files
 
 - `cli.ts` - Main analysis pipeline
 - `eval.ts` - LLM-as-judge evaluation suite
+- `eval-continue-yn.ts`, `eval-cases/continue-yn.json` - End-to-end eval on the "Continue? Y/N" quiz bank (`eval-cases/continue-yn-project/` is its fixture project)
+- `project-scripts.ts` - Resolves `npm run X` / `make X` to script bodies for the LLM prompts
 - `security-preferences.example.md` - Example security rules (copy to `~/.claude/security-preferences.md`)
 - `log.jsonl` - Request log (gitignored)
 - `.env` - API key (gitignored)

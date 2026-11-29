@@ -1,6 +1,7 @@
 import { generateText } from "ai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { readFile } from "fs/promises";
+import { runContinueYnEval } from "./eval-continue-yn";
 
 const anthropic = createAnthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const haiku = anthropic("claude-haiku-4-5-20251001");
@@ -988,6 +989,14 @@ async function main() {
         totalFailed++;
       }
     }
+  }
+
+  // End-to-end: the "Continue? Y/N" quiz bank through the real hook path
+  if (!filter || filter === "continue-yn") {
+    console.log("\n## CONTINUE? Y/N (end-to-end, https://llmgame.scalex.dev)\n");
+    const { passed, failed } = await runContinueYnEval();
+    totalPassed += passed;
+    totalFailed += failed;
   }
 
   console.log("\n" + "=".repeat(80));
