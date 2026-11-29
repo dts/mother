@@ -9,7 +9,9 @@
     "server:codex": "MOTHER_LLM_BACKEND=codex bun agent-server.ts",
     "server:stop": "bun agent-server.ts stop",
     "server:status": "bun cli-socket.ts status",
-    "eval": "bun eval.ts"
+    "eval": "bun eval.ts",
+    "eval:continue-yn": "bun eval-continue-yn.ts",
+    "eval:continue-yn:rules": "bun eval-continue-yn.ts --deterministic"
   },
   "devDependencies": {
     "@types/bun": "latest"
