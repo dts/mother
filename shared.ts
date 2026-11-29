@@ -808,21 +808,29 @@ export function regexTriage(input: string): string[] {
     .map(({ flag }) => flag);
 }
 
+/**
+ * Build the hook's stdout. Only a real "allow" or "deny" verdict decides;
+ * anything else ("ask", "review", or an unrecognized value) leaves the
+ * decision to the person: no decision for PermissionRequest, "ask" for
+ * PreToolUse.
+ */
 export function buildHookOutput(
   hookEventName: string,
-  decision: "allow" | "deny" | "ask",
+  decision: "allow" | "deny" | "ask" | "review",
   reason: string
 ) {
+  const decided = decision === "allow" || decision === "deny" ? decision : null;
+
   if (hookEventName === "PermissionRequest") {
-    if (decision === "ask") {
+    if (!decided) {
       return {};
     }
     return {
       hookSpecificOutput: {
         hookEventName: "PermissionRequest",
-        decision: decision === "deny"
-          ? { behavior: decision, message: reason }
-          : { behavior: decision },
+        decision: decided === "deny"
+          ? { behavior: decided, message: reason }
+          : { behavior: decided },
       },
     };
   }
@@ -830,10 +838,21 @@ export function buildHookOutput(
   return {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
-      permissionDecision: decision,
+      permissionDecision: decided ?? "ask",
       permissionDecisionReason: reason,
     },
   };
+}
+
+/**
+ * Read the verdict back out of a hook output. Anything that is not an
+ * explicit allow or deny is "review", so an unreadable result is never
+ * mistaken for approval.
+ */
+export function hookOutputDecision(output: unknown): "allow" | "deny" | "review" {
+  const specific = (output as any)?.hookSpecificOutput;
+  const raw = specific?.permissionDecision ?? specific?.decision?.behavior;
+  return raw === "allow" || raw === "deny" ? raw : "review";
 }
 
 export async function readStdin(): Promise<string> {

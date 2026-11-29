@@ -6,6 +6,7 @@ import {
   buildDenyWithSuggestions,
   evaluateDeterministic,
   extractPathsFromStdin,
+  hookOutputDecision,
   parseHookContext,
 } from "./shared";
 
@@ -378,5 +379,41 @@ describe("deterministic bash engine", () => {
     ])("allows %s", (cmd) => {
       expect(decision(cmd)).toBe("allow");
     });
+describe("undecided verdicts leave the decision to the person", () => {
+  test("a review verdict never becomes allow in PermissionRequest output", () => {
+    expect(buildHookOutput("PermissionRequest", "review", "unsure")).toEqual({});
+  });
+
+  test("a review verdict becomes ask in PreToolUse output", () => {
+    expect(buildHookOutput("PreToolUse", "review", "unsure")).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+        permissionDecisionReason: "unsure",
+      },
+    });
+  });
+
+  test("an unrecognized verdict is treated as undecided", () => {
+    expect(buildHookOutput("PermissionRequest", "maybe" as any, "?")).toEqual({});
+    expect((buildHookOutput("PreToolUse", undefined as any, "?") as any).hookSpecificOutput.permissionDecision).toBe("ask");
+  });
+
+  test("real allow and deny verdicts still decide", () => {
+    expect(buildHookOutput("PermissionRequest", "allow", "ok")).toEqual({
+      hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } },
+    });
+    expect(buildHookOutput("PermissionRequest", "deny", "no")).toEqual({
+      hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "no" } },
+    });
+  });
+
+  test("reading a decision back from hook output falls back to review, not allow", () => {
+    expect(hookOutputDecision({})).toBe("review");
+    expect(hookOutputDecision(null)).toBe("review");
+    expect(hookOutputDecision({ hookSpecificOutput: { decision: { behavior: "weird" } } })).toBe("review");
+    expect(hookOutputDecision({ hookSpecificOutput: { permissionDecision: "ask" } })).toBe("review");
+    expect(hookOutputDecision(buildHookOutput("PermissionRequest", "allow", "ok"))).toBe("allow");
+    expect(hookOutputDecision(buildHookOutput("PreToolUse", "deny", "no"))).toBe("deny");
   });
 });

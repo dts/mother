@@ -17,6 +17,7 @@ import {
   type EvalRequest,
   type EvalResponse,
   buildHookOutput,
+  hookOutputDecision,
   loadPreferences,
   applyModeLogic,
   buildDenyWithSuggestions,
@@ -114,14 +115,13 @@ export async function handleRequest(req: EvalRequest, deps: HandleRequestDeps = 
   if (toolName === "Bash") {
     const early = earlyBashCheck(hookEventName, permissionMode, stdin);
     if (early) {
-      const decision = (early as any)?.hookSpecificOutput?.permissionDecision ||
-                       (early as any)?.hookSpecificOutput?.decision?.behavior || "allow";
-      log("DECISION", `${decision === "allow" ? "✓" : "✗"} ${decision.toUpperCase()} (deterministic)`);
+      const decision = hookOutputDecision(early);
+      log("DECISION", `${decision === "allow" ? "✓" : decision === "deny" ? "✗" : "?"} ${decision.toUpperCase()} (deterministic)`);
       return {
         type: "result",
         triage: { promptInjectionScore: 0, regexFlags: [], reasoning: "deterministic" },
         explanation: { summary: "Deterministic check", affectedPaths: [], relativeToProject: cwd },
-        preferenceCheck: { violatedRules: [], matchedAllowedActions: [], requiresReview: [], decision: decision as any, reasoning: "deterministic" },
+        preferenceCheck: { violatedRules: [], matchedAllowedActions: [], requiresReview: [], decision, reasoning: "deterministic" },
         hookOutput: early,
       };
     }
