@@ -789,7 +789,8 @@ export function parseEvalResponse(text: string): EvalResult {
 
   let decision = decisionMatch?.[1]?.toLowerCase() as "allow" | "deny" | "review";
   if (!["allow", "deny", "review"].includes(decision)) {
-    decision = "review";
+    // No readable verdict: fail closed.
+    decision = "deny";
   }
 
   return {
@@ -809,28 +810,35 @@ export function regexTriage(input: string): string[] {
 }
 
 /**
- * Build the hook's stdout. Only a real "allow" or "deny" verdict decides;
- * anything else ("ask", "review", or an unrecognized value) leaves the
- * decision to the person: no decision for PermissionRequest, "ask" for
- * PreToolUse.
+ * Build the hook's stdout. Mother never defaults to allow:
+ * - "allow" / "deny" decide.
+ * - "ask" / "review" leave the decision to the person: no decision for
+ *   PermissionRequest, "ask" for PreToolUse.
+ * - Anything else means the verdict couldn't be read, and is denied.
  */
 export function buildHookOutput(
   hookEventName: string,
   decision: "allow" | "deny" | "ask" | "review",
   reason: string
 ) {
-  const decided = decision === "allow" || decision === "deny" ? decision : null;
+  const resolved: "allow" | "deny" | "ask" =
+    decision === "allow" || decision === "deny" ? decision
+    : decision === "ask" || decision === "review" ? "ask"
+    : "deny";
+  if (resolved === "deny" && decision !== "deny") {
+    reason = `Mother could not read a verdict (${String(decision)}); denied for safety. ${reason}`.trim();
+  }
 
   if (hookEventName === "PermissionRequest") {
-    if (!decided) {
+    if (resolved === "ask") {
       return {};
     }
     return {
       hookSpecificOutput: {
         hookEventName: "PermissionRequest",
-        decision: decided === "deny"
-          ? { behavior: decided, message: reason }
-          : { behavior: decided },
+        decision: resolved === "deny"
+          ? { behavior: resolved, message: reason }
+          : { behavior: resolved },
       },
     };
   }
@@ -838,21 +846,37 @@ export function buildHookOutput(
   return {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
-      permissionDecision: decided ?? "ask",
+      permissionDecision: resolved,
       permissionDecisionReason: reason,
     },
   };
 }
 
 /**
- * Read the verdict back out of a hook output. Anything that is not an
- * explicit allow or deny is "review", so an unreadable result is never
- * mistaken for approval.
+ * Output for when Mother could not evaluate a request at all (evaluator
+ * error, server unavailable, unreadable result). Failing closed: deny.
+ */
+export function evaluationFailureOutput(hookEventName: string, detail: string): object {
+  return buildHookOutput(
+    hookEventName,
+    "deny",
+    `Mother could not evaluate this request (${detail}), so it was denied for safety. Retry, or ask the user to approve it.`,
+  );
+}
+
+/**
+ * Read the verdict back out of a hook output. Explicit allow/deny are
+ * returned as-is; an explicit "ask" or an empty PermissionRequest output is
+ * "review" (the person decides); anything unreadable is "deny".
  */
 export function hookOutputDecision(output: unknown): "allow" | "deny" | "review" {
-  const specific = (output as any)?.hookSpecificOutput;
+  if (!output || typeof output !== "object") return "deny";
+  const specific = (output as any).hookSpecificOutput;
+  if (specific === undefined && Object.keys(output).length === 0) return "review";
   const raw = specific?.permissionDecision ?? specific?.decision?.behavior;
-  return raw === "allow" || raw === "deny" ? raw : "review";
+  if (raw === "allow" || raw === "deny") return raw;
+  if (raw === "ask") return "review";
+  return "deny";
 }
 
 export async function readStdin(): Promise<string> {
@@ -995,7 +1019,7 @@ export function extractPathsFromStdin(stdin: string): string[] {
 /**
  * Apply mode-specific logic to map a policy decision to a final hook decision.
  *
- * - acceptEdits: review → allow (user opted into autonomy)
+ * - acceptEdits: allow/deny pass through; review → ask (never auto-allowed)
  * - codex: allow/deny/review map directly to allow/deny/ask for PermissionRequest
  * - plan: reads/investigation → allow, real code writes → deny, plan doc writes → allow
  * - default: write-tool allow → ask (conservative)
@@ -1066,11 +1090,8 @@ export function applyModeLogic(
   }
 
   if (permissionMode === "acceptEdits" || permissionMode === "acceptAllEdits") {
-    // User opted into autonomy — convert "review" to "allow".
-    // Only genuine "deny" decisions (secrets, exfiltration, mass delete) should block.
-    if (finalDecision === "ask") {
-      finalDecision = "allow";
-    }
+    // User opted into autonomy for things Mother judged safe. A "review" means
+    // Mother couldn't decide, so it still goes to the person — never allow.
     return { decision: finalDecision };
   }
 

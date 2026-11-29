@@ -18,6 +18,7 @@ import {
   type EvalResponse,
   buildHookOutput,
   hookOutputDecision,
+  evaluationFailureOutput,
   loadPreferences,
   applyModeLogic,
   buildDenyWithSuggestions,
@@ -116,13 +117,18 @@ export async function handleRequest(req: EvalRequest, deps: HandleRequestDeps = 
     const early = earlyBashCheck(hookEventName, permissionMode, stdin);
     if (early) {
       const decision = hookOutputDecision(early);
+      // earlyBashCheck only short-circuits with a real verdict; if its output
+      // can't be read as allow/deny, fail closed instead of trusting it.
+      const hookOutput = decision === "allow" || decision === "deny"
+        ? early
+        : evaluationFailureOutput(hookEventName, "unreadable early-check result");
       log("DECISION", `${decision === "allow" ? "✓" : decision === "deny" ? "✗" : "?"} ${decision.toUpperCase()} (deterministic)`);
       return {
         type: "result",
         triage: { promptInjectionScore: 0, regexFlags: [], reasoning: "deterministic" },
         explanation: { summary: "Deterministic check", affectedPaths: [], relativeToProject: cwd },
-        preferenceCheck: { violatedRules: [], matchedAllowedActions: [], requiresReview: [], decision, reasoning: "deterministic" },
-        hookOutput: early,
+        preferenceCheck: { violatedRules: [], matchedAllowedActions: [], requiresReview: [], decision: decision === "review" ? "deny" : decision, reasoning: "deterministic" },
+        hookOutput,
       };
     }
   }
@@ -241,8 +247,20 @@ async function startServer() {
         }
 
         requestCount++;
-        const result = await handleRequest(body);
-        return Response.json(result);
+        try {
+          return Response.json(await handleRequest(body));
+        } catch (error) {
+          // Evaluation failed (LLM error, timeout, ...). Fail closed.
+          const message = error instanceof Error ? error.message : String(error);
+          log("DECISION", `✗ DENY (evaluation failed: ${message})`);
+          return Response.json({
+            type: "result",
+            triage: { promptInjectionScore: 0, regexFlags: [], reasoning: "evaluation failed" },
+            explanation: { summary: "Evaluation failed", affectedPaths: [], relativeToProject: body.cwd },
+            preferenceCheck: { violatedRules: [], matchedAllowedActions: [], requiresReview: [], decision: "deny", reasoning: `evaluation failed: ${message}` },
+            hookOutput: evaluationFailureOutput(body.hookEventName, message),
+          } satisfies EvalResponse);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : "Unknown error";
         return Response.json({ type: "error", message }, { status: 500 });

@@ -11,7 +11,7 @@
 
 import { appendFile } from "fs/promises";
 import { DEFAULT_INSTANCE_NAME, DEFAULT_PID_FILE, DEFAULT_PROVIDER_MODE, DEFAULT_SOCKET_PATH, SERVER_DIR } from "./server-identity";
-import { type EvalRequest, type EvalResponse, readStdin, parseHookContext, findGitRoot } from "./shared";
+import { type EvalRequest, type EvalResponse, readStdin, parseHookContext, findGitRoot, evaluationFailureOutput } from "./shared";
 import { notifyMuster } from "./muster";
 
 const SOCKET_PATH = process.env.MOTHER_SOCKET || DEFAULT_SOCKET_PATH;
@@ -169,7 +169,7 @@ async function main() {
 
     if (response.type === "error") {
       console.error(`[mother] server error: ${response.message}`);
-      console.error(`[mother] decision: ? PASSTHROUGH (server error)`);
+      console.error(`[mother] decision: ✗ DENY (server error)`);
       // Log the passthrough
       const logPath = `${import.meta.dir}/log.jsonl`;
       await appendFile(logPath, JSON.stringify({
@@ -177,10 +177,10 @@ async function main() {
         toolName,
         hookEventName,
         cwd,
-        passthrough: true,
+        failClosed: true,
         reason: `server error: ${response.message}`,
       }) + "\n");
-      console.log(JSON.stringify({}));
+      console.log(JSON.stringify(evaluationFailureOutput(hookEventName, `server error: ${response.message}`)));
       return;
     }
 
@@ -217,7 +217,7 @@ async function main() {
     await appendFile(logPath, JSON.stringify(logEntry, null, 2) + "\n");
 
     // Output hook response to stdout (this is what Claude Code reads)
-    console.log(JSON.stringify(response.hookOutput || {}));
+    console.log(JSON.stringify(response.hookOutput ?? evaluationFailureOutput(hookEventName, "server returned no hook output")));
   } catch (error) {
     // Server not running or connection failed — try to auto-start
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -234,7 +234,7 @@ async function main() {
 
           if (response.type === "error") {
             console.error(`[mother] server error on retry: ${response.message}`);
-            console.log(JSON.stringify({}));
+            console.log(JSON.stringify(evaluationFailureOutput(hookEventName, `server error: ${response.message}`)));
             return;
           }
 
@@ -260,7 +260,7 @@ async function main() {
           const logPath = `${import.meta.dir}/log.jsonl`;
           await appendFile(logPath, JSON.stringify(logEntry, null, 2) + "\n");
 
-          console.log(JSON.stringify(response.hookOutput || {}));
+          console.log(JSON.stringify(response.hookOutput ?? evaluationFailureOutput(hookEventName, "server returned no hook output")));
           return;
         } catch (retryError) {
           console.error(`[mother] retry failed: ${retryError instanceof Error ? retryError.message : retryError}`);
@@ -272,18 +272,18 @@ async function main() {
       console.error(`[mother] connection error: ${message}`);
     }
 
-    console.error(`[mother] decision: ? PASSTHROUGH (server unavailable)`);
+    console.error(`[mother] decision: ✗ DENY (server unavailable)`);
     const logPath = `${import.meta.dir}/log.jsonl`;
     await appendFile(logPath, JSON.stringify({
       timestamp: new Date().toISOString(),
       toolName,
       hookEventName,
       cwd,
-      passthrough: true,
+      failClosed: true,
       reason: message,
     }) + "\n");
 
-    console.log(JSON.stringify({}));
+    console.log(JSON.stringify(evaluationFailureOutput(hookEventName, `server unavailable: ${message}`)));
   }
 }
 

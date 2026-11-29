@@ -12,6 +12,7 @@ import { runAnalysisPipeline } from "./analysis-pipeline";
 import {
   PASSTHROUGH_TOOLS,
   buildHookOutput,
+  evaluationFailureOutput,
   readStdin,
   parseHookContext,
   findGitRoot,
@@ -47,11 +48,14 @@ async function queryText(prompt: string): Promise<string> {
   return result;
 }
 
+let failureHookEventName = "PreToolUse";
+
 async function main() {
   const args = process.argv.slice(2);
   const stdinContent = await readStdin();
   const ctx = parseHookContext(stdinContent);
   let { client, hookEventName, permissionMode, toolName, cwd } = ctx;
+  failureHookEventName = hookEventName;
   cwd = findGitRoot(cwd);
 
   if (PASSTHROUGH_TOOLS.includes(toolName)) {
@@ -107,4 +111,9 @@ async function main() {
   console.log(JSON.stringify(hookOutput));
 }
 
-main();
+main().catch((error) => {
+  // Mother couldn't evaluate the request (LLM error, timeout, ...). Fail closed.
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[mother] evaluation failed: ${message}`);
+  console.log(JSON.stringify(evaluationFailureOutput(failureHookEventName, message)));
+});

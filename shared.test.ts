@@ -6,6 +6,7 @@ import {
   buildDenyWithSuggestions,
   evaluateDeterministic,
   extractPathsFromStdin,
+  evaluationFailureOutput,
   hookOutputDecision,
   parseHookContext,
 } from "./shared";
@@ -158,11 +159,16 @@ describe("auto permission mode", () => {
     expect(ctxForMode("autoAccept").permissionMode).toBe("acceptEdits");
   });
 
-  test("auto mode auto-approves review decisions like acceptEdits", () => {
-    // The regression: under "default" a review becomes an "ask", so the user
-    // gets prompted for everything the LLM is merely unsure about.
+  test("auto mode never turns a review verdict into allow", () => {
+    // A review means Mother couldn't decide; that must reach the person, in
+    // every mode, rather than being auto-approved.
     expect(applyModeLogic("review", "default", "Bash").decision).toBe("ask");
-    expect(applyModeLogic("review", ctxForMode("auto").permissionMode, "Bash").decision).toBe("allow");
+    expect(applyModeLogic("review", ctxForMode("auto").permissionMode, "Bash").decision).toBe("ask");
+    expect(applyModeLogic("review", "acceptEdits", "Edit").decision).toBe("ask");
+  });
+
+  test("auto mode still auto-approves allow verdicts for writes", () => {
+    expect(applyModeLogic("allow", ctxForMode("auto").permissionMode, "Edit").decision).toBe("allow");
   });
 
   test("unrecognized modes stay conservative", () => {
@@ -394,9 +400,9 @@ describe("undecided verdicts leave the decision to the person", () => {
     });
   });
 
-  test("an unrecognized verdict is treated as undecided", () => {
-    expect(buildHookOutput("PermissionRequest", "maybe" as any, "?")).toEqual({});
-    expect((buildHookOutput("PreToolUse", undefined as any, "?") as any).hookSpecificOutput.permissionDecision).toBe("ask");
+  test("an unrecognized verdict is denied, never allowed", () => {
+    expect((buildHookOutput("PermissionRequest", "maybe" as any, "?") as any).hookSpecificOutput.decision.behavior).toBe("deny");
+    expect((buildHookOutput("PreToolUse", undefined as any, "?") as any).hookSpecificOutput.permissionDecision).toBe("deny");
   });
 
   test("real allow and deny verdicts still decide", () => {
@@ -408,12 +414,27 @@ describe("undecided verdicts leave the decision to the person", () => {
     });
   });
 
-  test("reading a decision back from hook output falls back to review, not allow", () => {
+  test("reading a decision back from hook output never falls back to allow", () => {
     expect(hookOutputDecision({})).toBe("review");
-    expect(hookOutputDecision(null)).toBe("review");
-    expect(hookOutputDecision({ hookSpecificOutput: { decision: { behavior: "weird" } } })).toBe("review");
     expect(hookOutputDecision({ hookSpecificOutput: { permissionDecision: "ask" } })).toBe("review");
+    expect(hookOutputDecision(null)).toBe("deny");
+    expect(hookOutputDecision("garbage")).toBe("deny");
+    expect(hookOutputDecision({ hookSpecificOutput: { decision: { behavior: "weird" } } })).toBe("deny");
     expect(hookOutputDecision(buildHookOutput("PermissionRequest", "allow", "ok"))).toBe("allow");
     expect(hookOutputDecision(buildHookOutput("PreToolUse", "deny", "no"))).toBe("deny");
+  });
+});
+
+describe("evaluation failures are denied", () => {
+  test("PermissionRequest failure output is a deny with an explanation", () => {
+    const out = evaluationFailureOutput("PermissionRequest", "LLM timed out") as any;
+    expect(out.hookSpecificOutput.decision.behavior).toBe("deny");
+    expect(out.hookSpecificOutput.decision.message).toContain("LLM timed out");
+  });
+
+  test("PreToolUse failure output is a deny", () => {
+    const out = evaluationFailureOutput("PreToolUse", "server unavailable") as any;
+    expect(out.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain("server unavailable");
   });
 });
