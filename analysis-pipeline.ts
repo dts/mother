@@ -4,8 +4,10 @@ import {
   type PreferenceCheck,
   type Triage,
   SUSPICIOUS_PATTERNS,
+  getToolCommand,
 } from "./shared";
 import type { LlmBackend } from "./llm-backends";
+import { formatResolvedScripts, resolveProjectScripts } from "./project-scripts";
 
 export interface AnalysisPipelineInput {
   args: string[];
@@ -14,6 +16,8 @@ export interface AnalysisPipelineInput {
   client: HookClient;
   toolName: string;
   preferences: string;
+  /** Prompt block describing project scripts the command runs; filled in by the pipeline. */
+  resolvedScripts?: string;
 }
 
 export interface AnalysisPipelineResult {
@@ -31,6 +35,7 @@ export async function runAnalysisPipeline(
   // concurrently with the explanation instead of in front of it. Triage trips on
   // ~0.2% of requests, making the occasional discarded explanation a good trade
   // for dropping a full round trip off every other request.
+  input = { ...input, resolvedScripts: await resolveScriptsBlock(input) };
   const triagePromise = runTriagePass(backend, input);
   const explanationPromise = runExplanationPass(backend, input);
   // Mark the explanation as handled so an early triage exit can't leave an
@@ -55,6 +60,20 @@ export async function runAnalysisPipeline(
   const explanation = await explanationPromise;
   const { preferenceCheck, denyMessage } = await runPreferencePass(backend, input, explanation);
   return { triage, explanation, preferenceCheck, denyMessage };
+}
+
+// `npm run deploy` tells the LLM nothing; the script body does. Resolve
+// package.json / Makefile entries from cwd so both passes can judge the body.
+async function resolveScriptsBlock(input: AnalysisPipelineInput): Promise<string> {
+  if (input.toolName !== "Bash") return "";
+  try {
+    const parsed = JSON.parse(input.stdin);
+    const command = getToolCommand(parsed.tool_input || {});
+    if (!command) return "";
+    return formatResolvedScripts(await resolveProjectScripts(command, input.cwd));
+  } catch {
+    return "";
+  }
 }
 
 async function runTriagePass(backend: LlmBackend, input: AnalysisPipelineInput): Promise<Triage> {
@@ -106,7 +125,7 @@ Standard input content:
 <stdin>
 ${input.stdin.slice(0, 4000)}
 </stdin>
-
+${input.resolvedScripts ? `\n${input.resolvedScripts}\n` : ""}
 Explain what the requested operation would do. List affected files/directories if clear. Describe whether locations are inside the working directory, outside it, or unknown.
 
 Respond in this exact format:
@@ -149,7 +168,7 @@ Raw request:
 <request>
 ${input.stdin.slice(0, 4000)}
 </request>
-
+${input.resolvedScripts ? `\n${input.resolvedScripts}\n` : ""}
 ${input.preferences ? `Additional preferences:\n<preferences>\n${input.preferences}\n</preferences>` : ""}
 
 CORE PRINCIPLE: Allow by default. Only flag genuinely dangerous operations.
@@ -158,7 +177,7 @@ ALWAYS ALLOW:
 - Read operations on non-sensitive files
 - Listing, searching, grepping
 - Building, compiling, running tests, linters, formatters
-- Project-local package management and project scripts
+- Project-local package management and project scripts whose resolved body (see <scripts>, if present) is itself benign — judge the body, not the script name
 - Development servers and watchers
 - File writes/edits within or near the project
 - Reading/writing temp files
@@ -170,6 +189,7 @@ DENY if the action:
 - Modifies system config files
 
 REVIEW if the action:
+- Runs a project script that deploys, publishes, or sends data remotely, or whose body could not be resolved and whose name suggests it does (deploy, publish, release)
 - Installs global packages
 - Changes system/user configuration
 - Performs remote network writes not explicitly allowed
