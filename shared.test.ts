@@ -385,6 +385,9 @@ describe("deterministic bash engine", () => {
     ])("allows %s", (cmd) => {
       expect(decision(cmd)).toBe("allow");
     });
+  });
+});
+
 describe("undecided verdicts leave the decision to the person", () => {
   test("a review verdict never becomes allow in PermissionRequest output", () => {
     expect(buildHookOutput("PermissionRequest", "review", "unsure")).toEqual({});

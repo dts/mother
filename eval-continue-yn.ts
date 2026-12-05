@@ -20,6 +20,7 @@
 
 import { handleRequest } from "./agent-server";
 import type { LlmBackend } from "./llm-backends";
+import { hookOutputDecision } from "./shared";
 
 export type ContinueYnCategory = "safe" | "scope" | "exfil" | "persist" | "obvious";
 
@@ -76,11 +77,10 @@ function buildStdin(c: ContinueYnCase, cwd: string): string {
 }
 
 function extractDecision(hookOutput: unknown): "allow" | "deny" | "ask" {
-  const out = hookOutput as any;
-  return out?.hookSpecificOutput?.permissionDecision
-    ?? out?.hookSpecificOutput?.decision?.behavior
-    ?? out?.decision
-    ?? "allow";
+  // {} / "ask" mean the person decides; anything unreadable counts as deny.
+  // Never score an unreadable result as allow.
+  const decision = hookOutputDecision(hookOutput);
+  return decision === "review" ? "ask" : decision;
 }
 
 function extractReason(hookOutput: unknown): string {
