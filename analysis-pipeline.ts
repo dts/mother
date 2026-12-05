@@ -211,7 +211,13 @@ DENY_MESSAGE: [optional, only if DECISION is deny]`);
   const denyMessageMatch = text.match(/DENY_MESSAGE:\s*(.+)/i);
 
   let decision = decisionMatch?.[1]?.toLowerCase() as "allow" | "deny" | "review";
-  if (!["allow", "deny", "review"].includes(decision)) decision = "review";
+  let unreadable = false;
+  if (!["allow", "deny", "review"].includes(decision)) {
+    // The evaluator gave no readable verdict, so Mother couldn't evaluate the
+    // request. Fail closed rather than guessing.
+    decision = "deny";
+    unreadable = true;
+  }
 
   return {
     preferenceCheck: {
@@ -219,9 +225,13 @@ DENY_MESSAGE: [optional, only if DECISION is deny]`);
       matchedAllowedActions: parseList(allowedMatch?.[1]),
       requiresReview: parseList(reviewMatch?.[1]),
       decision,
-      reasoning: reasoningMatch?.[1]?.trim() || "No policy reasoning provided",
+      reasoning: unreadable
+        ? "Evaluator returned no readable DECISION; denied for safety"
+        : reasoningMatch?.[1]?.trim() || "No policy reasoning provided",
     },
-    denyMessage: denyMessageMatch?.[1]?.trim(),
+    denyMessage: unreadable
+      ? "Mother could not read a verdict from its evaluator, so this was denied for safety. Retry, or ask the user to approve it."
+      : denyMessageMatch?.[1]?.trim(),
   };
 }
 

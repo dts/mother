@@ -36,6 +36,15 @@ Mother runs the same analysis pipeline for Claude and Codex requests. The LLM ba
 
 3. **Preference Check** - Evaluates against rules in `security-preferences.md` to decide: allow, deny, or require review.
 
+Mother never defaults to allow:
+
+| Outcome | PermissionRequest | PreToolUse |
+|---|---|---|
+| allow | `decision.behavior: "allow"` | `permissionDecision: "allow"` |
+| deny | `decision.behavior: "deny"` + `message` | `permissionDecision: "deny"` |
+| review (in any permission mode, including acceptEdits/auto) | `{}` — the person decides | `permissionDecision: "ask"` |
+| couldn't evaluate (evaluator error, unreadable verdict, server unavailable or erroring) | `decision.behavior: "deny"` | `permissionDecision: "deny"` |
+
 The default backend mode is `auto`: Claude requests use the Claude Code subscription backend, and Codex requests use the Codex subscription backend.
 
 ## Setup

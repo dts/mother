@@ -127,3 +127,29 @@ describe("analysis pipeline", () => {
     expect(withScripts.some((p) => !isExplanation(p) && !isTriage(p))).toBe(true);
   });
 });
+
+describe("analysis pipeline: undecidable evaluator output", () => {
+  const backendWithPreference = (preference: string): LlmBackend => ({
+    name: "local",
+    async generateText(prompt: string) {
+      if (isTriage(prompt)) return TRIAGE_CLEAN;
+      if (isExplanation(prompt)) return EXPLANATION;
+      return preference;
+    },
+  });
+
+  test("a missing DECISION line is denied, not reviewed or allowed", async () => {
+    const result = await runAnalysisPipeline(backendWithPreference("I think this is probably fine."), input);
+    expect(result.preferenceCheck.decision).toBe("deny");
+  });
+
+  test("an unrecognized DECISION value is denied", async () => {
+    const result = await runAnalysisPipeline(backendWithPreference("DECISION: maybe\nREASONING: unsure"), input);
+    expect(result.preferenceCheck.decision).toBe("deny");
+  });
+
+  test("an explicit review verdict stays review", async () => {
+    const result = await runAnalysisPipeline(backendWithPreference("DECISION: review\nREASONING: global install"), input);
+    expect(result.preferenceCheck.decision).toBe("review");
+  });
+});

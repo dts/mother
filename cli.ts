@@ -10,6 +10,7 @@ import { createLlmBackend } from "./llm-backends";
 import {
   PASSTHROUGH_TOOLS,
   buildHookOutput,
+  evaluationFailureOutput,
   readStdin,
   parseHookContext,
   findGitRoot,
@@ -23,11 +24,14 @@ import {
 } from "./shared";
 import { notifyMuster } from "./muster";
 
+let failureHookEventName = "PreToolUse";
+
 async function main() {
   const args = process.argv.slice(2);
   const stdinContent = await readStdin();
   const ctx = parseHookContext(stdinContent);
   let { client, hookEventName, permissionMode, toolName, cwd } = ctx;
+  failureHookEventName = hookEventName;
   cwd = findGitRoot(cwd);
 
   // Clear any stale "permission" state up front — by the time mother is
@@ -114,4 +118,9 @@ async function main() {
   console.log(JSON.stringify(hookOutput));
 }
 
-main();
+main().catch((error) => {
+  // Mother couldn't evaluate the request (LLM error, timeout, ...). Fail closed.
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[mother] evaluation failed: ${message}`);
+  console.log(JSON.stringify(evaluationFailureOutput(failureHookEventName, message)));
+});
